@@ -48,11 +48,11 @@ func (s *SidecarServer) handleLogsQuery(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	since, ok := parseTimeBound(w, query, "since")
+	since, ok := parseTimeBound(w, r.URL.RawQuery, "since")
 	if !ok {
 		return
 	}
-	until, ok := parseTimeBound(w, query, "until")
+	until, ok := parseTimeBound(w, r.URL.RawQuery, "until")
 	if !ok {
 		return
 	}
@@ -81,8 +81,21 @@ func (s *SidecarServer) handleLogsQuery(w http.ResponseWriter, r *http.Request) 
 
 // parseTimeBound reads an optional RFC 3339 query parameter; absent or empty gives
 // the zero time. On an unreadable value it writes the 400 response and returns false.
-func parseTimeBound(w http.ResponseWriter, query url.Values, name string) (time.Time, bool) {
-	value := strings.TrimSpace(query.Get(name))
+// It reads the raw query because url.Values silently drops a badly encoded pair.
+func parseTimeBound(w http.ResponseWriter, rawQuery, name string) (time.Time, bool) {
+	var value string
+	for _, pair := range strings.Split(rawQuery, "&") {
+		key, raw, _ := strings.Cut(pair, "=")
+		if decoded, err := url.QueryUnescape(key); err != nil || decoded != name {
+			continue
+		}
+		decoded, err := url.QueryUnescape(raw)
+		if err != nil {
+			decoded = raw // left encoded, so that time.Parse rejects it
+		}
+		value = strings.TrimSpace(decoded)
+		break
+	}
 	if value == "" {
 		return time.Time{}, true
 	}
