@@ -2976,8 +2976,7 @@ func TestSidecar_Enqueue_BackwardCompatibility(t *testing.T) {
 	}
 }
 
-// timeRangeRoutes serves a hub holding 10 entries, from 12:00:00Z to 12:00:09Z,
-// billing on even seconds and auth on odd ones.
+// timeRangeRoutes: 12:00:00Z to 12:00:09Z, billing on even seconds, auth on odd.
 func timeRangeRoutes(t *testing.T) http.Handler {
 	t.Helper()
 	hub := walspool.NewMemoryLogHub(100)
@@ -2996,7 +2995,7 @@ func timeRangeRoutes(t *testing.T) http.Handler {
 	return NewSidecarServer(nil, hub).Routes()
 }
 
-// assertLogSeconds expects a 200 JSON array whose entries fall on these seconds of 12:00.
+// assertLogSeconds compares seconds past 12:00.
 func assertLogSeconds(t *testing.T, routes http.Handler, path string, want ...int) {
 	t.Helper()
 	rec := doRequest(routes, http.MethodGet, path, "", nil)

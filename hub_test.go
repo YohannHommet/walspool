@@ -812,8 +812,7 @@ func atSecond(sec int) time.Time {
 	return timeRangeBase.Add(time.Duration(sec) * time.Second)
 }
 
-// withBounds sets LogQuery.Since and LogQuery.Until by name, so that this package
-// (and its non-regression tests) still compiles against a LogQuery without them.
+// withBounds uses reflection so the package compiles without Since and Until.
 func withBounds(t *testing.T, q walspool.LogQuery, since, until time.Time) walspool.LogQuery {
 	t.Helper()
 	v := reflect.ValueOf(&q).Elem()
@@ -828,7 +827,6 @@ func withBounds(t *testing.T, q walspool.LogQuery, since, until time.Time) walsp
 	return q
 }
 
-// hubWithSeconds ingests one entry per offset (in seconds after timeRangeBase), in the given order.
 func hubWithSeconds(t *testing.T, capacity int, seconds ...int) *walspool.MemoryLogHub {
 	t.Helper()
 	hub := walspool.NewMemoryLogHub(capacity)
@@ -894,9 +892,6 @@ func TestHub_QueryTimeRangeExactAfterWrapAroundWithEvictedOutlier(t *testing.T) 
 	assertSeconds(t, "since T+50s", got)
 }
 
-// Compares Query with a naive entry-by-entry filter over the live entries, on
-// fixed-seed sequences: several laps of small rings, weak and strong disorder,
-// outliers, and bounds falling exactly on ingested timestamps.
 func TestHub_QueryTimeRangeMatchesEntryByEntryFilterOnShuffledTimestamps(t *testing.T) {
 	outliers := []time.Time{
 		time.Date(1, 1, 2, 0, 0, 0, 0, time.UTC),
@@ -995,7 +990,6 @@ func TestHub_QueryTimeRangeCombinesWithOtherFiltersAndLimit(t *testing.T) {
 	hub := walspool.NewMemoryLogHub(50)
 	defer hub.Close()
 
-	// billing on even seconds, tr-a every third second, ERROR every fourth second.
 	for i := 0; i < 10; i++ {
 		entry := walspool.LogEntry{Topic: "range", Service: "auth", TraceID: "tr-b", Level: "INFO", Timestamp: atSecond(i)}
 		if i%2 == 0 {
@@ -1064,7 +1058,7 @@ func TestHub_SaturatedIngestAllocationsWithOrderedAndShuffledTimestamps(t *testi
 				ingest()
 			}
 
-			// Enough runs to cross several laps of the ring.
+			// several laps of the ring
 			if allocs := testing.AllocsPerRun(3*capacity, ingest); allocs > tc.maxAllocs {
 				t.Fatalf("got %v allocs per ingest on saturated buffer, want at most %v", allocs, tc.maxAllocs)
 			}

@@ -93,8 +93,7 @@ func BenchmarkHub_FalseSharingSeparateFields(b *testing.B) {
 	})
 }
 
-// timeWindower is the bound location step of Query, without the copy of results.
-// It is looked up at run time so that the package compiles without it.
+// timeWindower is looked up at run time so the package compiles without it.
 type timeWindower interface {
 	timeWindowLocked(since, until time.Time) (lo, hi int)
 }
@@ -110,8 +109,6 @@ func requireTimeWindower(tb testing.TB, h *MemoryLogHub) timeWindower {
 
 var windowTestBase = time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
 
-// millisTimestamp spaces entries by 1 ms. When late is true, one entry out of ten
-// is 1 to 4 ms behind.
 func millisTimestamp(i int, late bool) time.Time {
 	ts := windowTestBase.Add(time.Duration(i) * time.Millisecond)
 	if late && i%10 == 0 {
@@ -127,8 +124,6 @@ func ingestAtTime(tb testing.TB, h *MemoryLogHub, ts time.Time) {
 	}
 }
 
-// assertNarrowWindow checks that [lo, hi) holds every live entry of [since, until)
-// and hardly anything else.
 func assertNarrowWindow(t *testing.T, h *MemoryLogHub, since, until time.Time) {
 	t.Helper()
 	w := requireTimeWindower(t, h)
@@ -162,7 +157,6 @@ func TestMemoryLogHub_TimeWindowStaysNarrowWithSmallDisorder(t *testing.T) {
 	h := NewMemoryLogHub(capacity)
 	defer h.Close()
 
-	// Two and a half laps: live entries are 15000 to 24999.
 	for i := 0; i < 25000; i++ {
 		ingestAtTime(t, h, millisTimestamp(i, true))
 	}
@@ -198,8 +192,7 @@ func TestMemoryLogHub_TimeWindowNarrowsAgainThreeLapsAfterOutlier(t *testing.T) 
 
 var windowSink int
 
-// linearWindow is the reference scan: from the newest entry down to the first one
-// older than since by more than the largest disorder of the benchmark.
+// linearWindow is the reference scan; 10 ms exceeds the benchmark's disorder.
 func linearWindow(h *MemoryLogHub, since, until time.Time) (lo, hi int) {
 	floor := since.Add(-10 * time.Millisecond)
 	for p := h.count - 1; p >= 0; p-- {
@@ -214,8 +207,6 @@ func linearWindow(h *MemoryLogHub, since, until time.Time) (lo, hi int) {
 	return 0, hi
 }
 
-// BenchmarkHub_TimeWindow compares the location of the bounds of a 100 ms interval,
-// in the middle of a saturated hub, with a linear scan.
 func BenchmarkHub_TimeWindow(b *testing.B) {
 	const capacity = 50000
 	for _, order := range []struct {
