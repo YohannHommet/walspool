@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
+	"reflect"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -800,5 +803,265 @@ func TestHub_EvictionAllocationEfficiency(t *testing.T) {
 
 	if allocs > 1.0 {
 		t.Fatalf("expected at most 1 alloc per ingest on saturated buffer, got %f (slice reallocation detected)", allocs)
+	}
+}
+
+var timeRangeBase = time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
+
+func atSecond(sec int) time.Time {
+	return timeRangeBase.Add(time.Duration(sec) * time.Second)
+}
+
+// withBounds uses reflection so the package compiles without Since and Until.
+func withBounds(t *testing.T, q walspool.LogQuery, since, until time.Time) walspool.LogQuery {
+	t.Helper()
+	v := reflect.ValueOf(&q).Elem()
+	for i, bound := range []time.Time{since, until} {
+		name := []string{"Since", "Until"}[i]
+		field := v.FieldByName(name)
+		if !field.IsValid() || field.Type() != reflect.TypeOf(bound) {
+			t.Fatalf("LogQuery has no %s field of type time.Time", name)
+		}
+		field.Set(reflect.ValueOf(bound))
+	}
+	return q
+}
+
+func hubWithSeconds(t *testing.T, capacity int, seconds ...int) *walspool.MemoryLogHub {
+	t.Helper()
+	hub := walspool.NewMemoryLogHub(capacity)
+	t.Cleanup(func() { _ = hub.Close() })
+	for _, sec := range seconds {
+		if err := hub.Ingest(walspool.LogEntry{Topic: "range", Timestamp: atSecond(sec)}); err != nil {
+			t.Fatalf("ingest T+%ds: %v", sec, err)
+		}
+	}
+	return hub
+}
+
+func assertSeconds(t *testing.T, label string, got []walspool.LogEntry, want ...int) {
+	t.Helper()
+	seconds := make([]int, len(got))
+	for i, entry := range got {
+		seconds[i] = int(entry.Timestamp.Sub(timeRangeBase) / time.Second)
+	}
+	if !slices.Equal(seconds, want) {
+		t.Errorf("%s: got seconds %v, want %v", label, seconds, want)
+	}
+}
+
+func TestHub_QueryTimeRangeIncludesSinceAndExcludesUntil(t *testing.T) {
+	hub := hubWithSeconds(t, 50, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9)
+
+	got := hub.Query(withBounds(t, walspool.LogQuery{}, atSecond(3), atSecond(6)))
+	assertSeconds(t, "[T+3s, T+6s)", got, 3, 4, 5)
+}
+
+func TestHub_QueryTimeRangeZeroOrFarBoundDoesNotLimit(t *testing.T) {
+	hub := hubWithSeconds(t, 50, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9)
+	all := []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
+	var none time.Time
+	farPast := time.Date(1, 1, 2, 0, 0, 0, 0, time.UTC)
+	farFuture := time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
+
+	query := func(since, until time.Time) []walspool.LogEntry {
+		return hub.Query(withBounds(t, walspool.LogQuery{}, since, until))
+	}
+	assertSeconds(t, "since only", query(atSecond(7), none), 7, 8, 9)
+	assertSeconds(t, "until only", query(none, atSecond(2)), 0, 1)
+	assertSeconds(t, "no bound", query(none, none), all...)
+	assertSeconds(t, "until year 9999", query(none, farFuture), all...)
+	assertSeconds(t, "since year 1", query(farPast, none), all...)
+	assertSeconds(t, "since year 9999", query(farFuture, none))
+}
+
+func TestHub_QueryTimeRangeOutOfOrderArrivalsKeepArrivalOrder(t *testing.T) {
+	hub := hubWithSeconds(t, 50, 0, 5, 2, 9, 4)
+
+	got := hub.Query(withBounds(t, walspool.LogQuery{}, atSecond(2), atSecond(5)))
+	assertSeconds(t, "[T+2s, T+5s)", got, 2, 4)
+}
+
+func TestHub_QueryTimeRangeExactAfterWrapAroundWithEvictedOutlier(t *testing.T) {
+	hub := hubWithSeconds(t, 5, 100, 1, 2, 3, 4, 5)
+
+	got := hub.Query(withBounds(t, walspool.LogQuery{}, atSecond(2), atSecond(4)))
+	assertSeconds(t, "[T+2s, T+4s)", got, 2, 3)
+
+	got = hub.Query(withBounds(t, walspool.LogQuery{}, atSecond(50), time.Time{}))
+	assertSeconds(t, "since T+50s", got)
+}
+
+func TestHub_QueryTimeRangeMatchesEntryByEntryFilterOnShuffledTimestamps(t *testing.T) {
+	outliers := []time.Time{
+		time.Date(1, 1, 2, 0, 0, 0, 0, time.UTC),
+		time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC),
+	}
+	zone := time.FixedZone("plus2", 2*60*60)
+	pick := func(r *rand.Rand, values ...string) string { return values[r.IntN(len(values))] }
+
+	for _, capacity := range []int{1, 2, 3, 5, 8, 16, 64} {
+		for _, disorder := range []string{"weak", "strong", "outliers"} {
+			t.Run(fmt.Sprintf("capacity=%d/%s", capacity, disorder), func(t *testing.T) {
+				r := rand.New(rand.NewPCG(uint64(capacity), uint64(len(disorder))))
+				hub := walspool.NewMemoryLogHub(capacity)
+				defer hub.Close()
+				var live []walspool.LogEntry
+
+				for i := 0; i < 6*capacity+20; i++ {
+					ts := timeRangeBase.Add(time.Duration(i-r.IntN(4)) * time.Millisecond)
+					switch {
+					case disorder == "strong":
+						ts = timeRangeBase.Add(time.Duration(r.IntN(4*capacity+8)) * time.Millisecond)
+					case disorder == "outliers" && r.IntN(12) == 0:
+						ts = outliers[r.IntN(len(outliers))]
+					}
+					entry := walspool.LogEntry{
+						ID:        uint64(i + 1),
+						Topic:     "range",
+						Service:   pick(r, "billing", "auth"),
+						TraceID:   pick(r, "tr-a", "tr-b"),
+						Level:     pick(r, "INFO", "ERROR"),
+						Timestamp: ts,
+					}
+					if err := hub.Ingest(entry); err != nil {
+						t.Fatalf("ingest: %v", err)
+					}
+					live = append(live, entry)
+					if len(live) > capacity {
+						live = live[1:]
+					}
+
+					bound := func() time.Time {
+						present := live[r.IntN(len(live))].Timestamp
+						switch r.IntN(5) {
+						case 0:
+							return time.Time{}
+						case 1:
+							return present.Add(time.Nanosecond)
+						case 2:
+							return present.Add(-time.Nanosecond)
+						case 3:
+							return present.In(zone)
+						default:
+							return present
+						}
+					}
+					for n := 0; n < 4; n++ {
+						since, until := bound(), bound()
+						q := walspool.LogQuery{Limit: []int{0, 1, 3}[r.IntN(3)]}
+						if n > 0 {
+							q.Service = pick(r, "", "billing")
+							q.TraceID = pick(r, "", "tr-a")
+							q.Level = pick(r, "", "ERROR")
+						}
+
+						var want []uint64
+						for _, e := range live {
+							if (!since.IsZero() && e.Timestamp.Before(since)) ||
+								(!until.IsZero() && !e.Timestamp.Before(until)) ||
+								(q.Service != "" && e.Service != q.Service) ||
+								(q.TraceID != "" && e.TraceID != q.TraceID) ||
+								(q.Level != "" && e.Level != q.Level) {
+								continue
+							}
+							want = append(want, e.ID)
+						}
+						if q.Limit > 0 && len(want) > q.Limit {
+							want = want[len(want)-q.Limit:]
+						}
+
+						var got []uint64
+						for _, e := range hub.Query(withBounds(t, q, since, until)) {
+							got = append(got, e.ID)
+						}
+						if !slices.Equal(got, want) {
+							t.Fatalf("after %d ingests, query %+v since=%v until=%v: got IDs %v, want %v",
+								i+1, q, since, until, got, want)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestHub_QueryTimeRangeCombinesWithOtherFiltersAndLimit(t *testing.T) {
+	hub := walspool.NewMemoryLogHub(50)
+	defer hub.Close()
+
+	for i := 0; i < 10; i++ {
+		entry := walspool.LogEntry{Topic: "range", Service: "auth", TraceID: "tr-b", Level: "INFO", Timestamp: atSecond(i)}
+		if i%2 == 0 {
+			entry.Service = "billing"
+		}
+		if i%3 == 0 {
+			entry.TraceID = "tr-a"
+		}
+		if i%4 == 0 {
+			entry.Level = "ERROR"
+		}
+		if err := hub.Ingest(entry); err != nil {
+			t.Fatalf("ingest: %v", err)
+		}
+	}
+
+	query := func(q walspool.LogQuery, since, until int) []walspool.LogEntry {
+		return hub.Query(withBounds(t, q, atSecond(since), atSecond(until)))
+	}
+	assertSeconds(t, "service and limit", query(walspool.LogQuery{Service: "billing", Limit: 2}, 0, 8), 4, 6)
+	assertSeconds(t, "trace_id", query(walspool.LogQuery{TraceID: "tr-a"}, 1, 9), 3, 6)
+	assertSeconds(t, "trace_id and limit", query(walspool.LogQuery{TraceID: "tr-a", Limit: 1}, 0, 9), 6)
+	assertSeconds(t, "level", query(walspool.LogQuery{Level: "ERROR"}, 1, 8), 4)
+	assertSeconds(t, "level and limit", query(walspool.LogQuery{Level: "ERROR", Limit: 1}, 0, 8), 4)
+	assertSeconds(t, "trace_id and service", query(walspool.LogQuery{TraceID: "tr-a", Service: "billing"}, 1, 10), 6)
+	assertSeconds(t, "service and level", query(walspool.LogQuery{Service: "billing", Level: "INFO"}, 2, 7), 2, 6)
+}
+
+func TestHub_SaturatedIngestAllocationsWithOrderedAndShuffledTimestamps(t *testing.T) {
+	const capacity = 1000
+	ordered := func(i int) time.Time { return timeRangeBase.Add(time.Duration(i) * time.Millisecond) }
+	shuffled := func(i int) time.Time {
+		return timeRangeBase.Add(time.Duration(i*7919%capacity) * time.Millisecond)
+	}
+	cases := []struct {
+		name      string
+		timestamp func(int) time.Time
+		payload   json.RawMessage
+		maxAllocs float64
+	}{
+		{"ordered", ordered, nil, 1},
+		{"ordered with payload", ordered, json.RawMessage(`{"step":1}`), 2},
+		{"shuffled", shuffled, nil, 1},
+		{"shuffled with payload", shuffled, json.RawMessage(`{"step":1}`), 2},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hub := walspool.NewMemoryLogHub(capacity)
+			defer hub.Close()
+
+			entry := walspool.LogEntry{
+				Topic:   "bench",
+				Service: "service-perf",
+				TraceID: "trace-perf",
+				Level:   "INFO",
+				Payload: tc.payload,
+			}
+			i := 0
+			ingest := func() {
+				entry.Timestamp = tc.timestamp(i)
+				i++
+				_ = hub.Ingest(entry)
+			}
+			for i < capacity {
+				ingest()
+			}
+
+			// several laps of the ring
+			if allocs := testing.AllocsPerRun(3*capacity, ingest); allocs > tc.maxAllocs {
+				t.Fatalf("got %v allocs per ingest on saturated buffer, want at most %v", allocs, tc.maxAllocs)
+			}
+		})
 	}
 }

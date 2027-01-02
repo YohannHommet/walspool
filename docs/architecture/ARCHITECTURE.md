@@ -159,6 +159,7 @@ Le composant `hub.go` garantit la disponibilité immédiate des journaux pour l'
     2. _Hors verrou_ : Émission non-bloquante (`select ... default`) vers le channel tamponné de chaque abonné. Si un abonné sature son buffer, l'événement est abandonné pour ce client et le compteur `walspool_dropped_events_total` est incrémenté atomiquement.
 - **Requêtes Optimisées en $O(k)$ Bounded** :
   - La méthode `Query(q LogQuery)` itère à rebours (du plus récent au plus ancien) bornée strictement par `q.Limit`, assurant une réponse en **moins de 20 microsecondes** avec allocation mémoire minimale.
+  - `Since`/`Until` sont localisés par dichotomie, sauf avec `TraceID` ou `Service`, puis chaque entrée est filtrée exactement.
 
 ### 3.3. Coordinateur & Dispatcher d'Arrière-Plan (`Engine`)
 
@@ -264,7 +265,7 @@ Le sidecar expose 8 endpoints HTTP/SSE unifiés :
 | :----------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `POST /v1/logs`                      | **Récepteur OpenTelemetry (OTLP/HTTP)** natif (`application/x-protobuf` et `application/json`). Persistance WAL sub-15µs et indexation immédiate. Voir [Guide OpenTelemetry](../OPENTELEMETRY.md). |
 | `POST /enqueue` / `POST /v1/enqueue` | Ingestion synchrone WAL + Hub ($< 50\mu\text{s}$) avec code `202 Accepted` pour payloads JSON personnalisés.                                                                                       |
-| `GET /v1/logs`                       | Requête historique sur le Ring Buffer avec filtres `trace_id`, `service`, `level`, `limit`.                                                                                                        |
+| `GET /v1/logs`                       | Requête sur le Ring Buffer : `trace_id`, `service`, `level`, `limit`, `since` (inclus) et `until` (exclu). Bornes RFC 3339 sur l'heure de réception, `400` si illisibles.                         |
 | `GET /v1/logs/stream`                | Flux Server-Sent Events (SSE) temps réel avec keepalive toutes les 10s.                                                                                                                            |
 | `GET /metrics`                       | Métriques standardisées au format OpenMetrics / Prometheus.                                                                                                                                        |
 | `GET /healthz`                       | Sonde de vivacité Kubernetes (Liveness Probe - `200 OK`).                                                                                                                                          |

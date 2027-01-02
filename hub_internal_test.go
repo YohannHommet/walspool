@@ -3,6 +3,7 @@ package walspool
 import (
 	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -90,4 +91,150 @@ func BenchmarkHub_FalseSharingSeparateFields(b *testing.B) {
 			}
 		}
 	})
+}
+
+// timeWindower is looked up at run time so the package compiles without it.
+type timeWindower interface {
+	timeWindowLocked(since, until time.Time) (lo, hi int)
+}
+
+func requireTimeWindower(tb testing.TB, h *MemoryLogHub) timeWindower {
+	tb.Helper()
+	w, ok := any(h).(timeWindower)
+	if !ok {
+		tb.Fatal("MemoryLogHub has no timeWindowLocked(since, until time.Time) (lo, hi int): bounds are not located")
+	}
+	return w
+}
+
+var windowTestBase = time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
+
+func millisTimestamp(i int, late bool) time.Time {
+	ts := windowTestBase.Add(time.Duration(i) * time.Millisecond)
+	if late && i%10 == 0 {
+		ts = ts.Add(-time.Duration(1+i/10%4) * time.Millisecond)
+	}
+	return ts
+}
+
+func ingestAtTime(tb testing.TB, h *MemoryLogHub, ts time.Time) {
+	tb.Helper()
+	if err := h.Ingest(LogEntry{Topic: "window", Timestamp: ts}); err != nil {
+		tb.Fatalf("ingest: %v", err)
+	}
+}
+
+func assertNarrowWindow(t *testing.T, h *MemoryLogHub, since, until time.Time) {
+	t.Helper()
+	w := requireTimeWindower(t, h)
+
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	lo, hi := w.timeWindowLocked(since, until)
+
+	matching := 0
+	for p := 0; p < h.count; p++ {
+		ts := h.entries[(h.head+p)%h.capacity].Timestamp
+		if ts.Before(since) || !ts.Before(until) {
+			continue
+		}
+		matching++
+		if p < lo || p >= hi {
+			t.Fatalf("entry at logical position %d is in the interval but outside window [%d, %d)", p, lo, hi)
+		}
+	}
+	if matching == 0 {
+		t.Fatal("test setup: no entry in the interval")
+	}
+	if hi-lo > 2*matching {
+		t.Fatalf("window [%d, %d) spans %d entries for %d matching out of %d: not located",
+			lo, hi, hi-lo, matching, h.count)
+	}
+}
+
+func TestMemoryLogHub_TimeWindowStaysNarrowWithSmallDisorder(t *testing.T) {
+	const capacity = 10000
+	h := NewMemoryLogHub(capacity)
+	defer h.Close()
+
+	for i := 0; i < 25000; i++ {
+		ingestAtTime(t, h, millisTimestamp(i, true))
+	}
+
+	assertNarrowWindow(t, h, millisTimestamp(20000, false), millisTimestamp(20100, false))
+}
+
+func TestMemoryLogHub_TimeWindowNarrowsAgainThreeLapsAfterOutlier(t *testing.T) {
+	const capacity = 1000
+	outliers := map[string]time.Time{
+		"far past":   time.Date(1, 1, 2, 0, 0, 0, 0, time.UTC),
+		"far future": time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC),
+	}
+
+	for name, outlier := range outliers {
+		t.Run(name, func(t *testing.T) {
+			h := NewMemoryLogHub(capacity)
+			defer h.Close()
+
+			i := 0
+			for ; i < 1500; i++ {
+				ingestAtTime(t, h, millisTimestamp(i, false))
+			}
+			ingestAtTime(t, h, outlier)
+			for ; i < 1500+3*capacity; i++ {
+				ingestAtTime(t, h, millisTimestamp(i, false))
+			}
+
+			assertNarrowWindow(t, h, millisTimestamp(i-500, false), millisTimestamp(i-400, false))
+		})
+	}
+}
+
+var windowSink int
+
+// linearWindow is the reference scan; 10 ms exceeds the benchmark's disorder.
+func linearWindow(h *MemoryLogHub, since, until time.Time) (lo, hi int) {
+	floor := since.Add(-10 * time.Millisecond)
+	for p := h.count - 1; p >= 0; p-- {
+		ts := h.entries[(h.head+p)%h.capacity].Timestamp
+		if ts.Before(floor) {
+			return p + 1, hi
+		}
+		if hi == 0 && ts.Before(until) {
+			hi = p + 1
+		}
+	}
+	return 0, hi
+}
+
+func BenchmarkHub_TimeWindow(b *testing.B) {
+	const capacity = 50000
+	for _, order := range []struct {
+		name string
+		late bool
+	}{{"sorted", false}, {"disordered", true}} {
+		h := NewMemoryLogHub(capacity)
+		for i := 0; i < capacity; i++ {
+			ingestAtTime(b, h, millisTimestamp(i, order.late))
+		}
+		since := millisTimestamp(capacity/2, false)
+		until := since.Add(100 * time.Millisecond)
+
+		b.Run(order.name+"/linear", func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				lo, hi := linearWindow(h, since, until)
+				windowSink = hi - lo
+			}
+		})
+		b.Run(order.name+"/binary", func(b *testing.B) {
+			w := requireTimeWindower(b, h)
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				lo, hi := w.timeWindowLocked(since, until)
+				windowSink = hi - lo
+			}
+		})
+		_ = h.Close()
+	}
 }

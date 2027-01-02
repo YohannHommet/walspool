@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2972,5 +2973,111 @@ func TestSidecar_Enqueue_BackwardCompatibility(t *testing.T) {
 	}
 	if resp2.Status != "accepted" || resp2.Topic != "legacy.orders" {
 		t.Fatalf("unexpected legacy response: %+v", resp2)
+	}
+}
+
+// timeRangeRoutes: 12:00:00Z to 12:00:09Z, billing on even seconds, auth on odd.
+func timeRangeRoutes(t *testing.T) http.Handler {
+	t.Helper()
+	hub := walspool.NewMemoryLogHub(100)
+	t.Cleanup(func() { _ = hub.Close() })
+	base := time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < 10; i++ {
+		service := "billing"
+		if i%2 == 1 {
+			service = "auth"
+		}
+		err := hub.Ingest(walspool.LogEntry{Topic: "range", Service: service, Timestamp: base.Add(time.Duration(i) * time.Second)})
+		if err != nil {
+			t.Fatalf("ingest: %v", err)
+		}
+	}
+	return NewSidecarServer(nil, hub).Routes()
+}
+
+// assertLogSeconds compares seconds past 12:00.
+func assertLogSeconds(t *testing.T, routes http.Handler, path string, want ...int) {
+	t.Helper()
+	rec := doRequest(routes, http.MethodGet, path, "", nil)
+	if rec.Code != http.StatusOK {
+		t.Errorf("GET %s: got %d, want 200: %s", path, rec.Code, rec.Body.String())
+		return
+	}
+	var logs []walspool.LogEntry
+	if err := json.Unmarshal(rec.Body.Bytes(), &logs); err != nil {
+		t.Errorf("GET %s: decode %q: %v", path, rec.Body.String(), err)
+		return
+	}
+	seconds := make([]int, len(logs))
+	for i, entry := range logs {
+		seconds[i] = entry.Timestamp.Second()
+	}
+	if !slices.Equal(seconds, want) {
+		t.Errorf("GET %s: got seconds %v, want %v", path, seconds, want)
+	}
+}
+
+func TestSidecar_LogsQueryFiltersBySinceAndUntil(t *testing.T) {
+	routes := timeRangeRoutes(t)
+	const until = "&until=2026-10-13T12:00:06Z"
+
+	assertLogSeconds(t, routes, "/v1/logs?since=2026-10-13T12:00:03Z"+until, 3, 4, 5)
+	assertLogSeconds(t, routes, "/v1/logs?since=2026-10-13T14:00:03%2B02:00"+until, 3, 4, 5)
+	assertLogSeconds(t, routes, "/v1/logs?since=2026-10-13T12:00:02.5Z&until=2026-10-13T12:00:05.000000001Z", 3, 4, 5)
+	assertLogSeconds(t, routes, "/v1/logs?since=2026-10-13T12:00:07Z", 7, 8, 9)
+	assertLogSeconds(t, routes, "/v1/logs?until=2026-10-13T12:00:02Z", 0, 1)
+	assertLogSeconds(t, routes, "/v1/logs?since=2026-10-13T12:00:03Z"+until+"&limit=2", 4, 5)
+	assertLogSeconds(t, routes, "/v1/logs?since=2026-10-13T12:00:03Z"+until+"&service=billing", 4)
+}
+
+func TestSidecar_LogsQueryRejectsUnreadableTimeBound(t *testing.T) {
+	routes := timeRangeRoutes(t)
+
+	cases := []struct {
+		path      string
+		wantError string
+	}{
+		{"/v1/logs?since=hier", "invalid_since"},
+		{"/v1/logs?until=1700000000", "invalid_until"},
+		{"/v1/logs?since=2026-10-13T12:00:03Z&until=5m", "invalid_until"},
+	}
+	for _, tc := range cases {
+		rec := doRequest(routes, http.MethodGet, tc.path, "", nil)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("GET %s: got %d, want 400", tc.path, rec.Code)
+			continue
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+			t.Errorf("GET %s: got Content-Type %q, want application/json", tc.path, ct)
+		}
+		body := decodeJSON(t, rec)
+		if body["error"] != tc.wantError {
+			t.Errorf("GET %s: got error %v, want %s", tc.path, body["error"], tc.wantError)
+		}
+		message, _ := body["message"].(string)
+		if !strings.Contains(strings.ReplaceAll(message, " ", ""), "RFC3339") {
+			t.Errorf("GET %s: message %q does not name the expected RFC 3339 format", tc.path, message)
+		}
+	}
+
+	all := []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
+	assertLogSeconds(t, routes, "/v1/logs?since=", all...)
+	assertLogSeconds(t, routes, "/v1/logs?until=", all...)
+}
+
+func TestSidecar_LogsQueryEmptyOrInvertedRangeReturnsEmptyArray(t *testing.T) {
+	routes := timeRangeRoutes(t)
+
+	for _, path := range []string{
+		"/v1/logs?since=2026-10-13T12:00:06Z&until=2026-10-13T12:00:03Z",
+		"/v1/logs?since=2026-10-13T12:00:03Z&until=2026-10-13T12:00:03Z",
+	} {
+		rec := doRequest(routes, http.MethodGet, path, "", nil)
+		if rec.Code != http.StatusOK {
+			t.Errorf("GET %s: got %d, want 200", path, rec.Code)
+		}
+		if body := strings.TrimSpace(rec.Body.String()); body != "[]" {
+			t.Errorf("GET %s: got body %q, want []", path, body)
+		}
 	}
 }

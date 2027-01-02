@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -47,11 +48,22 @@ func (s *SidecarServer) handleLogsQuery(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
+	since, ok := parseTimeBound(w, r.URL.RawQuery, "since")
+	if !ok {
+		return
+	}
+	until, ok := parseTimeBound(w, r.URL.RawQuery, "until")
+	if !ok {
+		return
+	}
+
 	q := walspool.LogQuery{
 		TraceID: traceID,
 		Service: service,
 		Level:   level,
 		Limit:   limit,
+		Since:   since,
+		Until:   until,
 	}
 
 	var logs []walspool.LogEntry
@@ -65,6 +77,38 @@ func (s *SidecarServer) handleLogsQuery(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(logs)
+}
+
+// parseTimeBound writes a 400 and returns false on an unreadable value.
+// It reads the raw query because url.Values drops badly encoded pairs.
+func parseTimeBound(w http.ResponseWriter, rawQuery, name string) (time.Time, bool) {
+	var value string
+	for _, pair := range strings.Split(rawQuery, "&") {
+		key, raw, _ := strings.Cut(pair, "=")
+		if decoded, err := url.QueryUnescape(key); err != nil || decoded != name {
+			continue
+		}
+		decoded, err := url.QueryUnescape(raw)
+		if err != nil {
+			decoded = raw // rejected by time.Parse
+		}
+		value = strings.TrimSpace(decoded)
+		break
+	}
+	if value == "" {
+		return time.Time{}, true
+	}
+	bound, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"error":   "invalid_" + name,
+			"message": name + " must be an RFC 3339 timestamp, such as 2026-10-13T12:00:00Z",
+		})
+		return time.Time{}, false
+	}
+	return bound, true
 }
 
 func (s *SidecarServer) handleLogsStream(w http.ResponseWriter, r *http.Request) {
