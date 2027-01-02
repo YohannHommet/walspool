@@ -79,9 +79,8 @@ func (s *SidecarServer) handleLogsQuery(w http.ResponseWriter, r *http.Request) 
 	_ = json.NewEncoder(w).Encode(logs)
 }
 
-// parseTimeBound reads an optional RFC 3339 query parameter; absent or empty gives
-// the zero time. On an unreadable value it writes the 400 response and returns false.
-// It reads the raw query because url.Values silently drops a badly encoded pair.
+// parseTimeBound writes a 400 and returns false on an unreadable value.
+// It reads the raw query because url.Values drops badly encoded pairs.
 func parseTimeBound(w http.ResponseWriter, rawQuery, name string) (time.Time, bool) {
 	var value string
 	for _, pair := range strings.Split(rawQuery, "&") {
@@ -91,7 +90,7 @@ func parseTimeBound(w http.ResponseWriter, rawQuery, name string) (time.Time, bo
 		}
 		decoded, err := url.QueryUnescape(raw)
 		if err != nil {
-			decoded = raw // left encoded, so that time.Parse rejects it
+			decoded = raw // rejected by time.Parse
 		}
 		value = strings.TrimSpace(decoded)
 		break

@@ -172,8 +172,8 @@ curl -i -X POST http://localhost:9099/v1/enqueue \
 # Query indexed logs by trace ID
 curl -s "http://localhost:9099/v1/logs?trace_id=4bf92f3577b34da6a3ce929d0e0e4736"
 
-# Query logs received in [since, until), RFC 3339 (encode "+" as %2B in offsets)
-curl -s "http://localhost:9099/v1/logs?since=2026-10-13T12:00:00Z&until=2026-10-13T14:05:00%2B02:00"
+# Query logs by reception time
+curl -s "http://localhost:9099/v1/logs?since=2026-10-13T12:00:00Z&until=2026-10-13T12:05:00Z"
 
 # Stream live events over SSE
 curl -N "http://localhost:9099/v1/logs/stream?service=checkout-svc&level=info"
@@ -207,7 +207,7 @@ bin/walspool monitor
 | `POST` | `/v1/enqueue` | `202` / `503` | Enqueue single JSON event or stream `application/x-ndjson` (1 MiB max line). |
 | `POST` | `/v1/enqueue/batch` | `200` / `503` | Atomic all-or-nothing JSON array batch ingestion (1 MB max item, 10 MB max batch). |
 | `POST` | `/v1/logs` | `200` / `503` | Native OpenTelemetry OTLP HTTP log receiver (protobuf and JSON). |
-| `GET` | `/v1/logs` | `200` / `400` | Query in-memory ring buffer (`trace_id`, `service`, `level`, `limit`, `since`, `until`). `since` (inclusive) and `until` (exclusive) are RFC 3339 and compare against the time of reception, OTLP included; an unreadable value returns `400`. |
+| `GET` | `/v1/logs` | `200` / `400` | Query in-memory ring buffer (`trace_id`, `service`, `level`, `limit`, `since`, `until`). `since` (inclusive) and `until` (exclusive) are RFC 3339 reception times; `400` if unreadable. |
 | `GET` | `/v1/logs/stream` | `200` | Server-Sent Events (SSE) live stream (`service`, `level`). |
 | `GET` | `/v1/logs/stats` | `200` | Ring buffer capacity, occupancy, active streams, and dropped event counters. |
 | `POST` | `/flush` | `200` | Synchronous flush of pending WAL batches to the downstream sink. |

@@ -28,10 +28,8 @@ type LogQuery struct {
 	Service string
 	Level   string
 	Limit   int
-	// Since (inclusive) and Until (exclusive) bound the entry timestamps.
-	// A zero value leaves that side unbounded.
-	Since time.Time
-	Until time.Time
+	Since   time.Time // inclusive, zero = unbounded
+	Until   time.Time // exclusive, zero = unbounded
 }
 
 // StreamFilter defines criteria for real-time log event streaming.
@@ -101,10 +99,10 @@ type indexSpan struct {
 	count int32
 }
 
-// lapDisorder summarizes the timestamps written during one lap of the ring buffer.
+// lapDisorder covers one lap of the ring buffer.
 type lapDisorder struct {
-	newest   time.Time     // latest timestamp of the lap
-	lateness time.Duration // largest delay of an entry behind an earlier arrival
+	newest   time.Time
+	lateness time.Duration // largest delay behind an earlier arrival
 }
 
 // MemoryLogHub is the high-performance in-memory implementation of LogHub.
@@ -146,7 +144,7 @@ type MemoryLogHub struct {
 	subscribers map[uint64]*subscriber
 	nextSubID   uint64
 	closed      bool
-	laps        [2]lapDisorder // current lap, previous lap
+	laps        [2]lapDisorder // current, previous
 }
 
 // DefaultHubCapacity defines the standard ring buffer quota (50,000 logs).
@@ -358,15 +356,14 @@ func (h *MemoryLogHub) evictAndInsertLocked(item *LogEntry) int32 {
 	return pos
 }
 
-// observeTimeLocked records how late the timestamp written at pos is. Live entries
-// all belong to the current or the previous lap, so older laps are forgotten.
+// observeTimeLocked tracks lateness over two laps, which hold all live entries.
 // Caller holds h.mu.
 func (h *MemoryLogHub) observeTimeLocked(pos int32, ts time.Time) {
 	if pos == 0 {
 		h.laps[1] = h.laps[0]
 		h.laps[0] = lapDisorder{}
 	}
-	ts = ts.Round(0) // wall clock only, as returned to clients
+	ts = ts.Round(0) // drop the monotonic clock
 	lap := &h.laps[0]
 	if ts.After(lap.newest) {
 		lap.newest = ts
@@ -378,13 +375,12 @@ func (h *MemoryLogHub) observeTimeLocked(pos int32, ts time.Time) {
 	lap.lateness = max(lap.lateness, newest.Sub(ts))
 }
 
-// timeWindowLocked returns logical positions (0 = oldest) such that every entry of
-// [since, until) lies in [lo, hi). No entry is older than an earlier arrival by more
-// than the lateness, so binary searches widened by it stay exact on unsorted
-// timestamps. The window still needs an entry-by-entry filter. Caller holds h.mu.
+// timeWindowLocked returns logical positions [lo, hi) (0 = oldest) holding every entry
+// of [since, until), and possibly others: the lateness margin absorbs the disorder.
+// Caller holds h.mu.
 func (h *MemoryLogHub) timeWindowLocked(since, until time.Time) (lo, hi int) {
 	lateness := max(h.laps[0].lateness, h.laps[1].lateness)
-	if lateness == math.MaxInt64 { // time.Time.Sub saturated: no usable margin
+	if lateness == math.MaxInt64 { // Sub saturated
 		return 0, h.count
 	}
 	firstAtOrAfter := func(t time.Time) int {
@@ -490,7 +486,7 @@ func (h *MemoryLogHub) Query(q LogQuery) []LogEntry {
 	qService := strings.ToLower(strings.TrimSpace(q.Service))
 	qLevel := strings.ToUpper(strings.TrimSpace(q.Level))
 	since, until := q.Since.Round(0), q.Until.Round(0)
-	var lo, hi int // logical positions to scan when no index applies
+	var lo, hi int
 
 	// Determine bounded allocation capacity based on available candidate count and limit
 	allocCap := limit
@@ -565,7 +561,7 @@ func (h *MemoryLogHub) Query(q LogQuery) []LogEntry {
 		}
 	}
 
-	// Copy defensively, in arrival order (oldest first, newest last)
+	// Copy defensively, oldest arrival first
 	results := make([]LogEntry, len(matched))
 	for i, j := 0, len(matched)-1; j >= 0; i, j = i+1, j-1 {
 		results[i] = copyEntry(matched[j])
