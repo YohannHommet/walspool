@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -47,11 +48,22 @@ func (s *SidecarServer) handleLogsQuery(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
+	since, ok := parseTimeBound(w, query, "since")
+	if !ok {
+		return
+	}
+	until, ok := parseTimeBound(w, query, "until")
+	if !ok {
+		return
+	}
+
 	q := walspool.LogQuery{
 		TraceID: traceID,
 		Service: service,
 		Level:   level,
 		Limit:   limit,
+		Since:   since,
+		Until:   until,
 	}
 
 	var logs []walspool.LogEntry
@@ -65,6 +77,26 @@ func (s *SidecarServer) handleLogsQuery(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(logs)
+}
+
+// parseTimeBound reads an optional RFC 3339 query parameter; absent or empty gives
+// the zero time. On an unreadable value it writes the 400 response and returns false.
+func parseTimeBound(w http.ResponseWriter, query url.Values, name string) (time.Time, bool) {
+	value := strings.TrimSpace(query.Get(name))
+	if value == "" {
+		return time.Time{}, true
+	}
+	bound, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"error":   "invalid_" + name,
+			"message": name + " must be an RFC 3339 timestamp, such as 2026-10-13T12:00:00Z",
+		})
+		return time.Time{}, false
+	}
+	return bound, true
 }
 
 func (s *SidecarServer) handleLogsStream(w http.ResponseWriter, r *http.Request) {

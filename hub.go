@@ -3,6 +3,8 @@ package walspool
 import (
 	"encoding/json"
 	"fmt"
+	"math"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +28,10 @@ type LogQuery struct {
 	Service string
 	Level   string
 	Limit   int
+	// Since (inclusive) and Until (exclusive) bound the entry timestamps.
+	// A zero value leaves that side unbounded.
+	Since time.Time
+	Until time.Time
 }
 
 // StreamFilter defines criteria for real-time log event streaming.
@@ -52,7 +58,7 @@ type LogHub interface {
 	// Precondition: topic or service must not be empty.
 	Ingest(entry LogEntry) error
 
-	// Query returns a chronologically ordered slice of logs matching query criteria.
+	// Query returns the logs matching query criteria, in arrival order (oldest first).
 	// Postcondition: executes under 1ms.
 	Query(q LogQuery) []LogEntry
 
@@ -95,6 +101,12 @@ type indexSpan struct {
 	count int32
 }
 
+// lapDisorder summarizes the timestamps written during one lap of the ring buffer.
+type lapDisorder struct {
+	newest   time.Time     // latest timestamp of the lap
+	lateness time.Duration // largest delay of an entry behind an earlier arrival
+}
+
 // MemoryLogHub is the high-performance in-memory implementation of LogHub.
 // It maintains a fixed-size ring buffer with O(1) append and eviction,
 // alongside secondary indices by trace_id and service with zero-leak pruning.
@@ -134,6 +146,7 @@ type MemoryLogHub struct {
 	subscribers map[uint64]*subscriber
 	nextSubID   uint64
 	closed      bool
+	laps        [2]lapDisorder // current lap, previous lap
 }
 
 // DefaultHubCapacity defines the standard ring buffer quota (50,000 logs).
@@ -341,7 +354,56 @@ func (h *MemoryLogHub) evictAndInsertLocked(item *LogEntry) int32 {
 		h.entries[pos] = item
 		h.count++
 	}
+	h.observeTimeLocked(pos, item.Timestamp)
 	return pos
+}
+
+// observeTimeLocked records how late the timestamp written at pos is. Live entries
+// all belong to the current or the previous lap, so older laps are forgotten.
+// Caller holds h.mu.
+func (h *MemoryLogHub) observeTimeLocked(pos int32, ts time.Time) {
+	if pos == 0 {
+		h.laps[1] = h.laps[0]
+		h.laps[0] = lapDisorder{}
+	}
+	ts = ts.Round(0) // wall clock only, as returned to clients
+	lap := &h.laps[0]
+	if ts.After(lap.newest) {
+		lap.newest = ts
+	}
+	newest := lap.newest
+	if h.laps[1].newest.After(newest) {
+		newest = h.laps[1].newest
+	}
+	lap.lateness = max(lap.lateness, newest.Sub(ts))
+}
+
+// timeWindowLocked returns logical positions (0 = oldest) such that every entry of
+// [since, until) lies in [lo, hi). No entry is older than an earlier arrival by more
+// than the lateness, so binary searches widened by it stay exact on unsorted
+// timestamps. The window still needs an entry-by-entry filter. Caller holds h.mu.
+func (h *MemoryLogHub) timeWindowLocked(since, until time.Time) (lo, hi int) {
+	lateness := max(h.laps[0].lateness, h.laps[1].lateness)
+	if lateness == math.MaxInt64 { // time.Time.Sub saturated: no usable margin
+		return 0, h.count
+	}
+	firstAtOrAfter := func(t time.Time) int {
+		return sort.Search(h.count, func(p int) bool {
+			return !h.entries[(h.head+p)%h.capacity].Timestamp.Before(t)
+		})
+	}
+	lo, hi = 0, h.count
+	if !since.IsZero() {
+		lo = firstAtOrAfter(since.Add(-lateness))
+	}
+	if !until.IsZero() {
+		hi = firstAtOrAfter(until.Add(lateness))
+	}
+	return lo, hi
+}
+
+func inTimeRange(ts, since, until time.Time) bool {
+	return (since.IsZero() || !ts.Before(since)) && (until.IsZero() || ts.Before(until))
 }
 
 // snapshotSubscribersLocked copies the subscriber slice so notification can
@@ -407,7 +469,7 @@ func (h *MemoryLogHub) Ingest(entry LogEntry) error {
 	return nil
 }
 
-// Query retrieves logs matching criteria in chronological order with < 1ms response.
+// Query retrieves logs matching criteria in arrival order with < 1ms response.
 func (h *MemoryLogHub) Query(q LogQuery) []LogEntry {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
@@ -427,6 +489,8 @@ func (h *MemoryLogHub) Query(q LogQuery) []LogEntry {
 	qTraceID := strings.TrimSpace(q.TraceID)
 	qService := strings.ToLower(strings.TrimSpace(q.Service))
 	qLevel := strings.ToUpper(strings.TrimSpace(q.Level))
+	since, until := q.Since.Round(0), q.Until.Round(0)
+	var lo, hi int // logical positions to scan when no index applies
 
 	// Determine bounded allocation capacity based on available candidate count and limit
 	allocCap := limit
@@ -447,9 +511,8 @@ func (h *MemoryLogHub) Query(q LogQuery) []LogEntry {
 			return make([]LogEntry, 0)
 		}
 	} else {
-		if h.count < allocCap {
-			allocCap = h.count
-		}
+		lo, hi = h.timeWindowLocked(since, until)
+		allocCap = min(allocCap, hi-lo)
 	}
 
 	// Stack buffer for bounded candidate matching (avoids heap allocation for limit <= 128)
@@ -465,7 +528,7 @@ func (h *MemoryLogHub) Query(q LogQuery) []LogEntry {
 		span := h.byTraceID[qTraceID]
 		for curr := span.tail; curr != -1 && len(matched) < limit; curr = h.links[curr].prevTrace {
 			item := h.entries[curr]
-			if item == nil {
+			if item == nil || !inTimeRange(item.Timestamp, since, until) {
 				continue
 			}
 			if qService != "" && item.Service != qService {
@@ -480,7 +543,7 @@ func (h *MemoryLogHub) Query(q LogQuery) []LogEntry {
 		span := h.byService[qService]
 		for curr := span.tail; curr != -1 && len(matched) < limit; curr = h.links[curr].prevService {
 			item := h.entries[curr]
-			if item == nil {
+			if item == nil || !inTimeRange(item.Timestamp, since, until) {
 				continue
 			}
 			if qLevel != "" && item.Level != qLevel {
@@ -490,10 +553,9 @@ func (h *MemoryLogHub) Query(q LogQuery) []LogEntry {
 		}
 	} else {
 		// Ring buffer reverse iteration from newest to oldest
-		for i := 0; i < h.count && len(matched) < limit; i++ {
-			idx := (h.head + h.count - 1 - i + h.capacity) % h.capacity
-			item := h.entries[idx]
-			if item == nil {
+		for p := hi - 1; p >= lo && len(matched) < limit; p-- {
+			item := h.entries[(h.head+p)%h.capacity]
+			if item == nil || !inTimeRange(item.Timestamp, since, until) {
 				continue
 			}
 			if qLevel != "" && item.Level != qLevel {
@@ -503,7 +565,7 @@ func (h *MemoryLogHub) Query(q LogQuery) []LogEntry {
 		}
 	}
 
-	// Copy defensively directly in chronological order (oldest first, newest last)
+	// Copy defensively, in arrival order (oldest first, newest last)
 	results := make([]LogEntry, len(matched))
 	for i, j := 0, len(matched)-1; j >= 0; i, j = i+1, j-1 {
 		results[i] = copyEntry(matched[j])
